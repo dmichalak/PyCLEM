@@ -8,6 +8,7 @@ import napari
 import numpy as np
 from aicsimageio import AICSImage
 from magicgui import magicgui
+from pyclem._napari import call_button_text, clear_layers, set_call_button_text, viewer_canvas_size
 from pyclem.utils import (handle_overlaps,
                           separate_mask_features,
                           shapes_to_mask,
@@ -60,7 +61,7 @@ def checkseg_widget(
         checkseg_widget.__annotations__['px_size'] = None
 
     # Get current button mode
-    mode = checkseg_widget._call_button.text
+    mode = call_button_text(checkseg_widget)
 
     if mode == 'Start':
         # Lock all widgets except the button
@@ -166,7 +167,7 @@ def checkseg_widget(
                        size=checkseg_widget.tile_size_px,
                        scale=viewer.layers['EM image'].scale)
             # Change the button/mode for next run
-            checkseg_widget._call_button.text = 'Next'
+            set_call_button_text(checkseg_widget, 'Next')
         else:
             # Center view on whole image
             reset_view(viewer=viewer,
@@ -177,7 +178,7 @@ def checkseg_widget(
             viewer.layers['Grid'].visible = False
             viewer.layers['Progress map'].visible = False
             # Change the button/mode for next run
-            checkseg_widget._call_button.text = 'Save Mask and Finish'
+            set_call_button_text(checkseg_widget, 'Save Mask and Finish')
 
     elif mode == 'Next':
         # Mark last tile as done in progress map
@@ -185,7 +186,7 @@ def checkseg_widget(
                   center=checkseg_widget.centers[checkseg_widget.ind],
                   size=checkseg_widget.tile_size_px)
         # Save feature shapes
-        fn = Path(viewer.layers['EM image'].source.path)
+        fn = Path(filename)
         save_shapes(em_fn=fn,
                     domes_layer=viewer.layers['Domes'],
                     flats_layer=viewer.layers['Flats'],
@@ -226,7 +227,7 @@ def checkseg_widget(
                        size=np.max(viewer.layers['EM image'].data.shape[-2:]),
                        scale=viewer.layers['EM image'].scale)
             # change the button/mode for next run
-            checkseg_widget._call_button.text = 'Save Mask and Finish'
+            set_call_button_text(checkseg_widget, 'Save Mask and Finish')
 
     elif mode == 'Save Mask and Finish':
         # Translate minimal feature size to pixels
@@ -246,7 +247,7 @@ def checkseg_widget(
 
         # Save feature shapes
         print('Saving segmentation shapes ...')
-        fn = Path(viewer.layers['EM image'].source.path)
+        fn = Path(filename)
         save_shapes(em_fn=fn,
                     domes_layer=viewer.layers['Domes'],
                     flats_layer=viewer.layers['Flats'],
@@ -281,8 +282,7 @@ def checkseg_widget(
         # Reset viewer for next run
         print('Resetting viewer...')
         # Delete all existing layers
-        viewer.layers.select_all()
-        viewer.layers.remove_selected()
+        clear_layers(viewer)
         # Set created attributes back to None
         checkseg_widget.ind = 0
         checkseg_widget.tile_size_px = None
@@ -295,7 +295,7 @@ def checkseg_widget(
         checkseg_widget['redo'].enabled = True
 
         # Reset button/mode to 'Start'
-        checkseg_widget._call_button.text = 'Start'
+        set_call_button_text(checkseg_widget, 'Start')
         print('Done!')
 
 
@@ -412,6 +412,8 @@ def reset_view(viewer: 'napari.Viewer', center: Tuple[Union[float, int], Union[f
     """
     if scale is None:
         scale = (1, 1)
+    center = np.asarray(center)
+    scale = np.asarray(scale)
     if viewer.dims.ndisplay != 2:
         return  # Todo: Make this work for n-dimensional images? (e.g. 3D)
         #          For insights, see https://github.com/jni/affinder
@@ -420,7 +422,7 @@ def reset_view(viewer: 'napari.Viewer', center: Tuple[Union[float, int], Union[f
     # Set zoom to include area of 1.2 * size
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        canvas_size = viewer._canvas_size
+        canvas_size = viewer_canvas_size(viewer)
         zoom_scaling = np.mean(scale)  # Todo: Check if there is a better way to implement scaling
     viewer.camera.zoom = np.min(canvas_size) / np.max(1.2 * size * zoom_scaling)
 
@@ -530,8 +532,11 @@ def save_shapes(em_fn: Union[str, Path],  domes_layer: 'napari.Layer',
     em_fn = Path(em_fn)
     # Save Napari shapes layers
     for layer in [domes_layer, flats_layer, spheres_layer]:
+        path = em_fn.with_name(em_fn.stem + f'_shapes_{layer.name.lower()}.csv')
         if layer.data:
-            layer.save(em_fn.with_name(em_fn.stem + f'_shapes_{layer.name.lower()}.csv').as_posix())
+            layer.save(path.as_posix())
+        else:
+            path.unlink(missing_ok=True)
 
 
 def save_progress(fn_protocol: Union[Path, str], current_ind: int, tile_size: int) -> None:
@@ -641,20 +646,19 @@ def remove_edge_features(cellmask: np.ndarray, feature_layer: 'napari.Layer'):
     cellmask = cellmask.astype(bool)
     y, x = np.squeeze(cellmask.shape)
 
-    # Prepare logical list for overlaps (rows: features)
-    is_edge_feature = []
+    kept_features = []
     # Loop over features
-    for f, feature in enumerate(feature_layer.data):
+    for feature in feature_layer.data:
         # Get pixel coordinates for this feature
         feature_px = feature.astype(int)
         # Check if any of the feature pixels are outside the image or inside the cellmask
-        if (np.any(feature_px[:, 0] < 0) or np.any(feature_px[:, 0] > y) or
-                np.any(feature_px[:, 1] < 0) or np.any(feature_px[:, 1] > x) or
-                np.any(cellmask[feature_px[:, 0], feature_px[:, 1]])):
-            # Select feature for removal
-            feature_layer.selected_data.add(f)
-    # Remove edge features
-    feature_layer.remove_selected()
+        outside_image = (np.any(feature_px[:, 0] < 0) or np.any(feature_px[:, 0] >= y) or
+                         np.any(feature_px[:, 1] < 0) or np.any(feature_px[:, 1] >= x))
+        overlaps_cellmask = False if outside_image else np.any(cellmask[feature_px[:, 0], feature_px[:, 1]])
+        if not (outside_image or overlaps_cellmask):
+            kept_features.append(feature)
+    # Replace data directly to avoid relying on napari selection state.
+    feature_layer.data = kept_features
 
 
 def prep_for_gui(files: Union[List[Union[str, Path]], str, Path], parent_folder: Union[str, Path],
